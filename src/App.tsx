@@ -1,11 +1,11 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { 
   Wallet, PlusCircle, Trash2, 
-  User, ShieldCheck, LogOut, Loader2, Filter, Calendar, ChevronLeft, ChevronRight, Clock, Users, BarChart2, ShieldAlert, Share2, Check, ChevronDown, KeyRound, Lock 
+  User, ShieldCheck, LogOut, Loader2, Filter, Calendar, ChevronLeft, ChevronRight, Clock, Users, BarChart2, ShieldAlert, Share2, Check, ChevronDown, KeyRound, Lock, Calculator, Copy 
 } from 'lucide-react';
 import { initializeApp } from 'firebase/app';
 import { getDatabase, ref, push, set, get, remove, child } from 'firebase/database';
-import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid, Legend } from 'recharts';
+import { ResponsiveContainer, ComposedChart, Bar, Line, XAxis, YAxis, Tooltip, CartesianGrid, Legend } from 'recharts';
 
 // ==========================================
 // KONFIGURASI FIREBASE REALTIME DATABASE
@@ -42,9 +42,17 @@ export default function App() {
   const [selectedTargetUser, setSelectedTargetUser] = useState(ANGGOTA_LIST[0]);
   const [newPasswordInput, setNewPasswordInput] = useState('');
 
+  // Modal Kalkulator Pembagian Saldo State
+  const [showSplitModal, setShowSplitModal] = useState(false);
+  const [cadanganKas, setCadanganKas] = useState('0');
+  const [potongLoanOtomatis, setPotongLoanOtomatis] = useState(true);
+  const [copiedSplitWA, setCopiedSplitWA] = useState(false);
+  const [processingSplit, setProcessingSplit] = useState(false);
+
   // Filter State
   const [filterJenis, setFilterJenis] = useState('Semua');
   const [filterTanggal, setFilterTanggal] = useState('');
+  const [chartRange, setChartRange] = useState<'7' | '14' | '30'>('14');
 
   // Pagination State
   const [currentPage, setCurrentPage] = useState(1);
@@ -148,7 +156,7 @@ export default function App() {
     setUsernameInput('');
   };
 
-  const isAdmin = user && ADMIN_LIST.includes(user);
+  const isAdmin = Boolean(user && ADMIN_LIST.includes(user));
 
   // Fungsi Ubah Password Anggota / Admin ke Firebase
   const handleSaveNewPassword = async (e: React.FormEvent) => {
@@ -252,7 +260,7 @@ export default function App() {
       await set(newLogRef, logData);
 
       setTransactions(transactions.filter(t => t.id !== tx.id));
-      setLogs([ { id: newLogRef.key, ...logData }, ...logs ]);
+      setLogs([{ id: newLogRef.key, ...logData }, ...logs]);
 
     } catch (error) {
       console.error("Gagal menghapus data: ", error);
@@ -294,6 +302,111 @@ export default function App() {
     .reduce((acc, curr) => acc + curr.jumlah, 0);
 
   const userNetLoan = userLoanPinjam - userLoanKembali;
+
+  // Perhitungan Pembagian Saldo Kas ke Semua Anggota
+  const nominalCadangan = Math.max(0, parseFloat(cadanganKas) || 0);
+  const totalDanaDibagi = Math.max(0, (potongLoanOtomatis ? saldoUtama + netLoan : saldoUtama) - nominalCadangan);
+  const jatahKotorPerOrang = ANGGOTA_LIST.length > 0 ? Math.floor(totalDanaDibagi / ANGGOTA_LIST.length) : 0;
+
+  const rincianPembagian = ANGGOTA_LIST.map((nama) => {
+    const pinjam = transactions
+      .filter((t) => t.jenis === 'Loan' && t.anggotaLoan === nama && t.aksiLoan === 'Peminjaman')
+      .reduce((acc, c) => acc + c.jumlah, 0);
+    const kembali = transactions
+      .filter((t) => t.jenis === 'Loan' && t.anggotaLoan === nama && t.aksiLoan === 'Pengembalian')
+      .reduce((acc, c) => acc + c.jumlah, 0);
+    const sisaLoan = Math.max(0, pinjam - kembali);
+    const potongan = potongLoanOtomatis ? sisaLoan : 0;
+    const terimaBersih = jatahKotorPerOrang - potongan;
+
+    return { nama, sisaLoan, potongan, terimaBersih };
+  });
+
+  const handleCopySplitWA = () => {
+    const rincianTeks = rincianPembagian
+      .map((item) => {
+        if (potongLoanOtomatis && item.potongan > 0) {
+          return `• ${item.nama}: *Rp ${item.terimaBersih.toLocaleString()}* (Jatah Rp ${jatahKotorPerOrang.toLocaleString()} - Potong Loan Rp ${item.potongan.toLocaleString()})`;
+        }
+        return `• ${item.nama}: *Rp ${item.terimaBersih.toLocaleString()}*`;
+      })
+      .join('\n');
+
+    const teksWA = `💸 *REKAP PEMBAGIAN SALDO KAS ROHINGYA 5.0*
+💰 Saldo Kas Utama: Rp ${saldoUtama.toLocaleString()}
+🏦 Dana Cadangan Disisakan: Rp ${nominalCadangan.toLocaleString()}
+👥 Jatah Rata (${ANGGOTA_LIST.length} Anggota): Rp ${jatahKotorPerOrang.toLocaleString()} / orang
+
+📋 *RINCIAN DITERIMA ANGGOTA*
+${rincianTeks}
+
+_Dihitung otomatis via sistem Rohingya 5.0_ 🤖✨`;
+
+    navigator.clipboard.writeText(teksWA).then(() => {
+      setCopiedSplitWA(true);
+      setTimeout(() => setCopiedSplitWA(false), 3000);
+    });
+  };
+
+  // Simpan Pembagian ke Database sebagai Transaksi Resmi
+  const handleRecordSplitTransactions = async () => {
+    if (!window.confirm('Catat pembagian saldo ini ke riwayat transaksi & lunasi potongan loan anggota?')) return;
+
+    setProcessingSplit(true);
+    try {
+      const now = new Date();
+      const tanggalWIB = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
+      const jamWIB = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Jakarta', hour: '2-digit', minute: '2-digit', hour12: false }).format(now);
+
+      const newEntries: any[] = [];
+
+      for (const item of rincianPembagian) {
+        if (potongLoanOtomatis && item.potongan > 0) {
+          const loanPayData = {
+            tanggal: tanggalWIB,
+            jam: jamWIB,
+            jenis: 'Loan',
+            subKategori: '-',
+            jumlah: item.potongan,
+            keterangan: `Pelunasan Loan otomatis dari pembagian kas`,
+            anggotaLoan: item.nama,
+            aksiLoan: 'Pengembalian',
+            inputBy: user,
+            createdAt: Date.now(),
+          };
+          const loanRef = push(ref(db, 'transactions'));
+          await set(loanRef, loanPayData);
+          newEntries.push({ id: loanRef.key, ...loanPayData });
+        }
+
+        if (item.terimaBersih > 0) {
+          const splitTxData = {
+            tanggal: tanggalWIB,
+            jam: jamWIB,
+            jenis: 'Pengeluaran',
+            subKategori: '-',
+            jumlah: item.terimaBersih,
+            keterangan: `Pembagian Saldo Kas - ${item.nama}`,
+            anggotaLoan: '-',
+            aksiLoan: '-',
+            inputBy: user,
+            createdAt: Date.now(),
+          };
+          const splitRef = push(ref(db, 'transactions'));
+          await set(splitRef, splitTxData);
+          newEntries.push({ id: splitRef.key, ...splitTxData });
+        }
+      }
+
+      setTransactions([...newEntries.reverse(), ...transactions]);
+      setShowSplitModal(false);
+    } catch (error) {
+      console.error('Gagal mencatat pembagian saldo:', error);
+      alert('Gagal menyimpan transaksi pembagian ke database.');
+    } finally {
+      setProcessingSplit(false);
+    }
+  };
 
   // Generator Teks WhatsApp Berdasarkan Periode
   const handleCopyWAReport = (periodeType: 'Harian' | 'Mingguan' | 'Bulanan') => {
@@ -375,19 +488,40 @@ _Laporan otomatis sistem Rohingya 5.0_ 🤖✨`;
     });
   };
 
-  // Menyiapkan Data Grafik Per Transaksi
-  const chartData = [...transactions]
-    .sort((a, b) => a.createdAt - b.createdAt)
-    .map((t) => {
+  // Menyiapkan Data Grafik Cashflow Harian (Agregasi per Tanggal + Saldo Kumulatif)
+  const dailyMap: { [date: string]: { tanggal: string; Pemasukan: number; Pengeluaran: number; netHarian: number; Saldo: number } } = {};
+  const sortedAsc = [...transactions].sort((a, b) => a.createdAt - b.createdAt);
+
+  sortedAsc.forEach((t) => {
+    if (!t.tanggal) return;
+    const tgl = t.tanggal;
+    if (!dailyMap[tgl]) {
+      dailyMap[tgl] = { tanggal: tgl, Pemasukan: 0, Pengeluaran: 0, netHarian: 0, Saldo: 0 };
+    }
+
+    const isMasuk = t.jenis === 'Inbound' || t.jenis === 'Outbound' || (t.jenis === 'Loan' && t.aksiLoan === 'Pengembalian');
+    if (isMasuk) {
+      dailyMap[tgl].Pemasukan += t.jumlah;
+      dailyMap[tgl].netHarian += t.jumlah;
+    } else {
+      dailyMap[tgl].Pengeluaran += t.jumlah;
+      dailyMap[tgl].netHarian -= t.jumlah;
+    }
+  });
+
+  let runningBalance = 0;
+  const allDailyData = Object.values(dailyMap)
+    .sort((a, b) => a.tanggal.localeCompare(b.tanggal))
+    .map((day) => {
+      runningBalance += day.netHarian;
       return {
-        tanggalOnly: t.tanggal,
-        keterangan: t.keterangan,
-        Inbound: t.jenis === 'Inbound' ? t.jumlah : 0,
-        Outbound: t.jenis === 'Outbound' ? t.jumlah : 0,
-        Pengeluaran: t.jenis === 'Pengeluaran' ? t.jumlah : 0,
-        Loan: t.jenis === 'Loan' ? (t.aksiLoan === 'Peminjaman' ? t.jumlah : -t.jumlah) : 0,
+        ...day,
+        labelTanggal: day.tanggal.slice(5),
+        Saldo: runningBalance,
       };
     });
+
+  const chartData = allDailyData.slice(-Number(chartRange));
 
   // Filter Transaksi berdasarkan Kategori & Tanggal
   const filteredTransactions = transactions.filter(t => {
@@ -483,6 +617,18 @@ _Laporan otomatis sistem Rohingya 5.0_ 🤖✨`;
               </div>
             </div>
             <div className="flex items-center space-x-2">
+              {/* Tombol Kalkulator Pembagian Saldo KHUSUS ADMIN */}
+              {isAdmin && (
+                <button
+                  onClick={() => setShowSplitModal(true)}
+                  className="flex items-center space-x-1.5 px-3 py-2 bg-amber-600/20 hover:bg-amber-600/30 text-amber-400 border border-amber-500/30 rounded-xl text-xs font-semibold transition"
+                  title="Kalkulator Pembagian Saldo"
+                >
+                  <Calculator size={15} />
+                  <span className="hidden sm:inline">Bagi Saldo</span>
+                </button>
+              )}
+
               {/* Tombol Ganti Password */}
               <button 
                 onClick={() => {
@@ -584,40 +730,71 @@ _Laporan otomatis sistem Rohingya 5.0_ 🤖✨`;
             </div>
           </div>
 
-          {/* Grafik Statistik Keuangan Per Transaksi */}
+          {/* Grafik Cashflow Harian */}
           <div className="bg-slate-800 p-6 rounded-2xl border border-slate-700">
-            <h2 className="text-lg font-bold text-white mb-4 flex items-center space-x-2">
-              <BarChart2 size={20} className="text-emerald-400" />
-              <span>Grafik Riwayat Transaksi</span>
-            </h2>
-            <div className="w-full overflow-x-auto overflow-y-hidden">
+            <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 mb-4">
+              <h2 className="text-lg font-bold text-white flex items-center space-x-2">
+                <BarChart2 size={20} className="text-emerald-400" />
+                <span>Cashflow Harian & Tren Saldo</span>
+              </h2>
+              <div className="flex bg-slate-900 p-1 rounded-xl border border-slate-700 text-xs">
+                {[
+                  { label: '7 Hari', val: '7' },
+                  { label: '14 Hari', val: '14' },
+                  { label: '30 Hari', val: '30' },
+                ].map((opt) => (
+                  <button
+                    key={opt.val}
+                    onClick={() => setChartRange(opt.val as '7' | '14' | '30')}
+                    className={`px-3 py-1 rounded-lg font-medium transition ${
+                      chartRange === opt.val
+                        ? 'bg-emerald-600 text-white'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="w-full h-80">
               {chartData.length === 0 ? (
-                <div className="flex h-80 items-center justify-center text-slate-400 text-sm">
+                <div className="flex h-full items-center justify-center text-slate-400 text-sm">
                   Belum ada data transaksi untuk ditampilkan pada grafik.
                 </div>
               ) : (
-                <div style={{ minWidth: Math.max(chartData.length * 60, 600), height: 320 }}>
-                  <ResponsiveContainer width="99%" height="100%">
-                    <BarChart data={chartData} margin={{ top: 10, right: 30, left: 0, bottom: 0 }}>
-                      <CartesianGrid strokeDasharray="3 3" stroke="#334155" />
-                      <XAxis dataKey="tanggalOnly" stroke="#94a3b8" fontSize={11} interval={0} angle={-25} textAnchor="end" height={45} />
-                      <YAxis stroke="#94a3b8" fontSize={12} tickFormatter={(val) => `Rp ${(val / 1000).toLocaleString()}rb`} />
-                      <Tooltip 
-                        cursor={{fill: 'rgba(255, 255, 255, 0.05)'}}
-                        contentStyle={{ backgroundColor: '#1e293b', borderColor: '#334155', borderRadius: '0.75rem', color: '#fff' }}
-                        formatter={(value: any, name: any, item: any) => [
-                          `Rp ${Math.abs(Number(value)).toLocaleString()}`, 
-                          `${name} (${item.payload.keterangan})`
-                        ]}
-                      />
-                      <Legend wrapperStyle={{ fontSize: '12px', paddingTop: '10px' }} />
-                      <Bar dataKey="Inbound" fill="#10b981" radius={[4, 4, 0, 0]} />
-                      <Bar dataKey="Outbound" fill="#3b82f6" radius={[4, 4, 0, 0]} />
-                      <Bar dataKey="Pengeluaran" fill="#ef4444" radius={[4, 4, 0, 0]} />
-                      <Bar dataKey="Loan" fill="#f97316" radius={[4, 4, 0, 0]} />
-                    </BarChart>
-                  </ResponsiveContainer>
-                </div>
+                <ResponsiveContainer width="100%" height="100%">
+                  <ComposedChart data={chartData} margin={{ top: 10, right: 15, left: 0, bottom: 0 }}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#334155" vertical={false} />
+                    <XAxis dataKey="labelTanggal" stroke="#94a3b8" fontSize={12} />
+                    <YAxis
+                      stroke="#94a3b8"
+                      fontSize={12}
+                      tickFormatter={(val) =>
+                        Math.abs(val) >= 1000000
+                          ? `${(val / 1000000).toFixed(1)}jt`
+                          : `${(val / 1000).toLocaleString()}rb`
+                      }
+                    />
+                    <Tooltip
+                      cursor={{ fill: 'rgba(255, 255, 255, 0.05)' }}
+                      contentStyle={{ backgroundColor: '#1e293b', borderColor: '#334155', borderRadius: '0.75rem', color: '#fff' }}
+                      labelFormatter={(label, payload) => payload?.[0]?.payload?.tanggal || label}
+                      formatter={(value: any, name: any) => [`Rp ${Number(value).toLocaleString()}`, name]}
+                    />
+                    <Legend wrapperStyle={{ fontSize: '12px', paddingTop: '10px' }} />
+                    <Bar dataKey="Pemasukan" fill="#10b981" radius={[4, 4, 0, 0]} maxBarSize={36} />
+                    <Bar dataKey="Pengeluaran" fill="#ef4444" radius={[4, 4, 0, 0]} maxBarSize={36} />
+                    <Line
+                      type="monotone"
+                      dataKey="Saldo"
+                      stroke="#38bdf8"
+                      strokeWidth={2.5}
+                      dot={{ r: 4, fill: '#38bdf8' }}
+                    />
+                  </ComposedChart>
+                </ResponsiveContainer>
               )}
             </div>
           </div>
@@ -902,6 +1079,114 @@ _Laporan otomatis sistem Rohingya 5.0_ 🤖✨`;
           </div>
         </main>
       </div>
+
+      {/* Modal Kalkulator Pembagian Saldo (Khusus Admin) */}
+      {showSplitModal && isAdmin && (
+        <div className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
+          <div className="bg-slate-800 border border-slate-700 p-6 rounded-2xl w-full max-w-lg space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto">
+            <div className="flex justify-between items-center border-b border-slate-700 pb-3">
+              <h3 className="text-lg font-bold text-white flex items-center space-x-2">
+                <Calculator size={20} className="text-amber-400" />
+                <span>Kalkulator Pembagian Saldo</span>
+              </h3>
+              <button
+                onClick={() => setShowSplitModal(false)}
+                className="text-slate-400 hover:text-white text-sm font-bold px-2"
+              >
+                ✕
+              </button>
+            </div>
+
+            {/* Ringkasan & Pengaturan */}
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div className="bg-slate-900 p-3 rounded-xl border border-slate-700">
+                <span className="text-slate-400 block">Saldo Kas Utama</span>
+                <span className="text-base font-bold text-emerald-400">Rp {saldoUtama.toLocaleString()}</span>
+              </div>
+              <div className="bg-slate-900 p-3 rounded-xl border border-slate-700">
+                <span className="text-slate-400 block">Jatah Kotor / Anggota</span>
+                <span className="text-base font-bold text-white">Rp {jatahKotorPerOrang.toLocaleString()}</span>
+              </div>
+            </div>
+
+            <div className="space-y-3 text-xs">
+              <div>
+                <label className="block text-slate-400 mb-1">Sisakan Dana Cadangan Kas (Rp)</label>
+                <input
+                  type="number"
+                  min="0"
+                  value={cadanganKas}
+                  onChange={(e) => setCadanganKas(e.target.value)}
+                  className="w-full bg-slate-900 border border-slate-700 text-white p-2.5 rounded-xl text-sm focus:outline-none focus:border-amber-500"
+                  placeholder="0"
+                />
+              </div>
+
+              <label className="flex items-center space-x-2.5 bg-slate-900 p-3 rounded-xl border border-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={potongLoanOtomatis}
+                  onChange={(e) => setPotongLoanOtomatis(e.target.checked)}
+                  className="rounded text-amber-500 focus:ring-0"
+                />
+                <span className="text-slate-200">
+                  Potong sisa <strong>Loan</strong> anggota secara otomatis dari jatah masing-masing
+                </span>
+              </label>
+            </div>
+
+            {/* Tabel Rincian Per Anggota */}
+            <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+              {rincianPembagian.map((item) => (
+                <div
+                  key={item.nama}
+                  className="bg-slate-900 px-3.5 py-2.5 rounded-xl border border-slate-700/60 flex items-center justify-between text-xs"
+                >
+                  <div>
+                    <span className="font-semibold text-white text-sm">{item.nama}</span>
+                    {item.sisaLoan > 0 && (
+                      <span className="block text-amber-400 text-[11px]">
+                        Sisa Loan: Rp {item.sisaLoan.toLocaleString()}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-right">
+                    <span className={`font-bold text-sm ${item.terimaBersih < 0 ? 'text-red-400' : 'text-emerald-400'}`}>
+                      Rp {item.terimaBersih.toLocaleString()}
+                    </span>
+                    {potongLoanOtomatis && item.potongan > 0 && (
+                      <span className="block text-[10px] text-slate-400">
+                        (Setelah potong loan)
+                      </span>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Tombol Aksi */}
+            <div className="flex flex-col sm:flex-row gap-2 pt-2">
+              <button
+                type="button"
+                onClick={handleCopySplitWA}
+                className="flex-1 bg-slate-700 hover:bg-slate-600 text-white py-2.5 px-3 rounded-xl text-xs font-semibold flex items-center justify-center space-x-1.5 transition"
+              >
+                {copiedSplitWA ? <Check size={15} className="text-emerald-400" /> : <Copy size={15} />}
+                <span>{copiedSplitWA ? 'Rekap WA Tersalin!' : 'Salin Rekap WA'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleRecordSplitTransactions}
+                disabled={processingSplit || totalDanaDibagi <= 0}
+                className="flex-1 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white py-2.5 px-3 rounded-xl text-xs font-semibold flex items-center justify-center space-x-1.5 transition"
+              >
+                {processingSplit && <Loader2 size={15} className="animate-spin" />}
+                <span>{processingSplit ? 'Mencatat...' : 'Eksekusi & Catat ke Kas'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Modal Ganti Password */}
       {showChangePasswordModal && (
